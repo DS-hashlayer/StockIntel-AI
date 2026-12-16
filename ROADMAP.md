@@ -1,23 +1,19 @@
 # StockIntel AI 2.0
 
-These are proposed upgrades. The current Streamlit app uses daily prices for its model and displays headline sentiment separately.
+Version 2.0 replaces the Streamlit prototype with a local Python server and a browser dashboard. See the [setup guide](README.md) for launch instructions, data sources and limitations. The [Version 1.0 snapshot](https://github.com/DS-hashlayer/StockIntel-AI/tree/c95eaa28f8433b90e55bb75131f83c08ffef2d3e) remains available in Git history.
 
-## Data quality and charts
+## Available in 2.0
 
-- Handle missing closing prices and flag incomplete or stale quotes.
-- Support company and ticker search for NSE and BSE stocks, watchlists, comparisons and a screener.
-- Add candlesticks, intraday prices, index snapshots and market movers. Show the source, timestamp and delay for each feed.
-- Expand technical indicators and show quarterly results, profitability and valuation in Indian currency units.
+- Search Indian stocks and indices, build a watchlist, compare symbols and inspect candlestick charts.
+- Review news sentiment, company fundamentals, global markets, policy announcements and portfolio risk.
+- Check price alerts while the server runs. Explore institutional flows, bulk and block deals and options chains using available feeds or CSV imports.
+- Compare one-session and five-session forecasts with a baseline. The model uses news only when the timestamped archive has enough coverage.
+- Search research evidence locally, with optional answers from an installed Ollama model.
 
-## Model evaluation and news
+## Remaining work
 
-- Compare the random forest with simple baselines and other models on rolling, chronological test periods. Report performance against the baselines and check probability calibration.
-- Remove duplicate headlines and account for publication time and relevance.
-- Test combined news and price forecasts only with historical news available at each forecast time. Compare the results with a price-only model.
+- Evaluate forecast calibration on additional historical periods.
+- Expand coverage of quarterly financial statements and company comparisons.
+- Investigate tick-by-tick streaming and alert delivery when the local server is offline.
 
-## Market context and research tools
-
-- Explore FII and DII activity, bulk and block deals, options chains, government and RBI announcements, and global market movements.
-- Add price alerts, portfolio risk analysis and a research chatbot that links to its sources.
-
-Real-time feeds and historical datasets depend on provider access and licensing.
+The current intraday feeds use periodic requests. Live data availability depends on provider access. Sample mode uses simulated data.

@@ -1,79 +1,427 @@
-import streamlit as st
-import yfinance as yf
-import pandas as pd
-import numpy as np
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, balanced_accuracy_score
-from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+"""StockIntel AI 2.0. Local single-user dashboard and alert worker."""
 
-st.set_page_config(page_title='StockIntel AI', layout='wide')
-st.title('StockIntel AI | Market intelligence')
-st.caption('Research prototype • End-of-day forecasting • Not a trading signal')
-symbol = st.sidebar.text_input('Ticker (NSE: .NS, BSE: .BO)', 'TATASTEEL.NS').strip().upper()
-@st.cache_data(ttl=900)
-def prices(symbol):
-    return yf.Ticker(symbol).history(period='5y', auto_adjust=True)
-@st.cache_data(ttl=900)
-def news(symbol):
-    return yf.Ticker(symbol).news
-@st.cache_data(ttl=3600)
-def fundamentals(symbol):
-    return yf.Ticker(symbol).info
-try:
-    df=prices(symbol)
-    if len(df)<250: raise ValueError('Insufficient price history; check the ticker.')
-except Exception as e:
-    st.error(f'Price data unavailable: {e}'); st.stop()
-c=df.Close
-r=c.pct_change(); delta=c.diff()
-gain=delta.clip(lower=0).ewm(alpha=1/14,adjust=False).mean()
-loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False).mean()
-f=pd.DataFrame({'return_1':r,'return_5':c.pct_change(5),'return_20':c.pct_change(20),'sma20_ratio':c/c.rolling(20).mean()-1,'sma50_ratio':c/c.rolling(50).mean()-1,'volatility':r.rolling(20).std(),'rsi':100-100/(1+gain/loss.replace(0,np.nan)),'volume_ratio':df.Volume/df.Volume.rolling(20).mean()-1,'macd':(c.ewm(span=12).mean()-c.ewm(span=26).mean())/c})
-f=f.replace([np.inf,-np.inf],np.nan).dropna()
-future=c.shift(-1)
-y=(future>c).astype(int).where(future.notna()).reindex(f.index)
-X=f.loc[y.notna()]; y=y.dropna().astype(int)
-cut=int(len(X)*.8)
-if cut<100 or y.iloc[:cut-1].nunique()<2 or y.iloc[cut:].nunique()<2:
-    st.error('Insufficient varied training/test data.'); st.stop()
-model=RandomForestClassifier(n_estimators=200,max_depth=5,min_samples_leaf=15,random_state=42)
-# Purge boundary row because its label uses the following session.
-model.fit(X.iloc[:cut-1],y.iloc[:cut-1]); pred=model.predict(X.iloc[cut:]); acc=accuracy_score(y.iloc[cut:],pred); bal=balanced_accuracy_score(y.iloc[cut:],pred)
-baseline=max(y.iloc[cut:].mean(),1-y.iloc[cut:].mean())
-model.fit(X,y)
-latest=f.iloc[[-1]]; p=model.predict_proba(latest)[0,list(model.classes_).index(1)]
-if latest.index[-1]!=df.index[-1]: st.warning('Latest feature row is older than the latest quote.')
-a,b,d,e=st.columns(4)
-a.metric('Latest adjusted close',f'{c.iloc[-1]:,.2f}',f'{r.iloc[-1]*100:.2f}%')
-b.metric('Model direction', 'UP' if p>.5 else 'DOWN / FLAT' if p<.5 else 'UNCERTAIN')
-d.metric('Model up score',f'{p:.1%}')
-e.metric('Holdout accuracy',f'{acc:.1%}')
-st.caption(f'Forecast feature date: {latest.index[-1].date()} | Next trading session | Down class includes unchanged prices. Model scores are not calibrated probabilities. Latest bar may be incomplete during trading hours.')
-t1,t2,t3,t4=st.tabs(['Price & technicals','News sentiment','Fundamentals','Model evaluation'])
-with t1:
-    st.line_chart(pd.DataFrame({'Close':c,'SMA 20':c.rolling(20).mean(),'SMA 50':c.rolling(50).mean()}).tail(250))
-    st.metric('RSI (14)',f'{latest.rsi.iloc[0]:.1f}')
-    st.bar_chart(df.Volume.tail(60))
-with t2:
-    analyzer=SentimentIntensityAnalyzer(); rows=[]
+import argparse
+import json
+import math
+import os
+import re
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import numpy as np
+import pandas as pd
+
+import data as feeds
+from analysis_engine import forecast, global_sensitivity, indicators, now, portfolio
+from data import archive, cache, daily, db, name, news, parallel, valid
+from research import answer, chain, impact, import_data, policy, reports
+
+ROOT = Path(__file__).parent
+MODES = ("sample", "yahoo", "broker")
+
+
+def jsonsafe(obj):
+    if isinstance(obj, dict):
+        return {str(k): jsonsafe(v) for k, v in obj.items()}
+    if isinstance(obj, (tuple, list)):
+        return [jsonsafe(x) for x in obj]
+    if isinstance(obj, pd.Timestamp):
+        return str(obj.date())
+    if isinstance(obj, np.generic):
+        obj = obj.item()
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
+
+
+def stale(d):
+    ref = pd.Timestamp(now().date())
+    if now().hour < 16:
+        ref -= pd.Timedelta(days=1)
+    ref = pd.offsets.BDay().rollback(ref)
+    return bool(d.index[-1] < ref)
+
+
+def summary(s, demo):
+    d, _ = daily(s, demo)
+    c = d.Close
+    return dict(
+        symbol=s,
+        name=name(s),
+        price=c.iloc[-1],
+        change=c.iloc[-1] / c.iloc[-2] - 1,
+        asOf=c.index[-1],
+        stale=not demo and stale(d),
+        week=c.iloc[-1] / c.iloc[-6] - 1 if len(c) >= 6 else None,
+        month=c.iloc[-1] / c.iloc[-22] - 1 if len(c) >= 22 else None,
+        spark=c.tail(30).tolist(),
+        rsi=indicators(d).rsi.iloc[-1],
+    )
+
+
+def candles(d, mini=False):
+    return [
+        [t.strftime("%Y-%m-%d %H:%M" if mini else "%Y-%m-%d")]
+        + [round(x, 4) for x in arr]
+        for t, arr in zip(d.index, d.values.tolist())
+    ]
+
+
+def snapshot(s, demo):
+    d, removed = daily(s, demo)
+    summary_data = summary(s, demo)
+    return dict(
+        **summary_data,
+        skipped=removed,
+        stats=indicators(d).iloc[-1].to_dict(),
+        bars=candles(d),
+        volume=d.Volume.iloc[-1],
+    )
+
+
+@cache(210, 36)
+def model(s, demo, h, version):
+    d, _ = daily(s, demo)
+    return dict(**forecast(d, archive(s, demo), h), stale=not demo and stale(d))
+
+
+def predict(s, demo, h):
+    with db() as c:
+        v = c.execute(
+            "SELECT count(*),max(time),sum(julianday(time)) FROM news WHERE symbol=?",
+            (s,),
+        ).fetchone()
+    return model(s, demo, h, tuple(v))
+
+
+def global_market(s, demo):
+    d, _ = daily(s, demo)
+
+    def calc(sym):
+        ref, _ = daily(sym, demo)
+        lag = sym in ("^GSPC", "^IXIC", "CL=F", "GC=F", "INR=X")
+        return dict(**summary(sym, demo), **global_sensitivity(d, ref, lag), lag=lag)
+
+    return parallel(calc, feeds.WORLD)
+
+
+def headlines(s, demo):
+    error = None
     try:
-        for item in news(symbol):
-            n=item.get('content',item); title=n.get('title',''); url=(n.get('canonicalUrl') or {}).get('url') or n.get('link','')
-            if title: rows.append({'Headline':title,'Published':n.get('pubDate',''),'Score':analyzer.polarity_scores(title)['compound'],'URL':url})
-    except Exception as exc: st.warning(f'News unavailable: {exc}')
-    if rows:
-        table=pd.DataFrame(rows); score=table.Score.mean(); st.metric('Mean headline sentiment',f'{score:+.2f}'); st.dataframe(table,column_config={'URL':st.column_config.LinkColumn('Source')},hide_index=True)
-    else: st.info('No headlines returned.')
-    st.caption('English headline sentiment only, not full-article analysis. News is separate from the price model; historical timestamped news is required to train a combined model without leakage.')
-with t3:
+        rows = news(s, demo)
+    except ValueError as e:
+        rows = []
+        error = str(e)
+    if not rows:
+        rows = archive(s, demo)[:15]
+        if rows:
+            error = "Showing archived headlines by first available time."
+    dates = [(now() - pd.Timestamp(x["time"])).total_seconds() / 86400 for x in rows]
+    weights = np.exp(-np.log(2) * np.clip(dates, 0, 180) / 3)
+    score = np.average([r["score"] for r in rows], weights=weights) if rows else None
+    return dict(rows=rows, score=score, notice=error)
+
+
+def alerts(mode):
+    with db() as c:
+        return [
+            dict(r)
+            for r in c.execute(
+                "SELECT * FROM alerts WHERE mode=? ORDER BY id DESC", (mode,)
+            )
+        ]
+
+
+def new_alert(mode, s, side, level):
+    if side not in ["above", "below"] or not math.isfinite(level) or level <= 0:
+        raise ValueError("Choose a positive price and a direction.")
+    with db() as c:
+        if len([x for x in alerts(mode) if not x["fired"]]) >= 15:
+            raise ValueError("Limit of 15 active alerts per feed.")
+        c.execute(
+            "INSERT INTO alerts(mode,symbol,side,level,created,state) VALUES(?,?,?,?,?,?)",
+            (mode, s, side, level, now().isoformat(), "Waiting for a fresh price"),
+        )
+
+
+def check_alerts(mode, provider=None):
+    active = [r for r in alerts(mode) if not r["fired"]]
+    if not active:
+        return
     try:
-        info=fundamentals(symbol)
-        st.write(info.get('longName',symbol)); st.write(info.get('longBusinessSummary','Summary unavailable.'))
-        st.table(pd.DataFrame([(label, str(info.get(key,'Unavailable'))) for label,key in [('Market cap','marketCap'),('Trailing P/E','trailingPE'),('Debt/equity','debtToEquity'),('Revenue growth','revenueGrowth'),('Profit margin','profitMargins'),('Sector','sector')]],columns=['Metric','Value']))
-    except Exception as exc: st.warning(f'Fundamentals unavailable: {exc}')
-with t4:
-    st.write(f'Chronological holdout: {X.index[cut].date()} to {X.index[-1].date()} ({len(pred)} sessions).')
-    st.write(f'Accuracy: {acc:.1%} | Balanced accuracy: {bal:.1%} | Majority-class benchmark: {baseline:.1%}')
-    st.bar_chart(pd.Series(model.feature_importances_,index=X.columns).sort_values())
-    st.warning('Historical accuracy does not guarantee future results. No transaction-cost backtest, live execution, or probability calibration is implemented.')
-st.caption('Source: Yahoo Finance via yfinance. Data may be delayed, incomplete or unavailable; verify provider terms before commercial use.')
+        quotes = (provider or feeds.quotes)(
+            tuple(sorted({r["symbol"] for r in active})), mode
+        )
+    except Exception:
+        quotes = {}
+    with db() as c:
+        for r in active:
+            q = quotes.get(r["symbol"])
+            hit = False
+            state = "Quote unavailable"
+            if q:
+                t = pd.Timestamp(q["time"])
+                age = (now() - t).total_seconds()
+                fresh = (
+                    q.get("trade", True)
+                    and -5 <= age <= (150 if mode == "yahoo" else 90)
+                    and t >= pd.Timestamp(r["created"])
+                )
+                hit = fresh and (
+                    q["price"] >= r["level"]
+                    if r["side"] == "above"
+                    else q["price"] <= r["level"]
+                )
+                state = (
+                    "Triggered"
+                    if hit
+                    else ("Monitoring" if fresh else "Waiting for a fresh price")
+                )
+            c.execute(
+                "UPDATE alerts SET state=?,last=?,stamp=?,fired=? WHERE id=? AND fired IS NULL",
+                (
+                    state,
+                    q["price"] if q else None,
+                    q["time"] if q else None,
+                    now().isoformat() if hit else None,
+                    r["id"],
+                ),
+            )
+
+
+def worker(mode):
+    while True:
+        try:
+            check_alerts(mode)
+        except Exception:
+            pass
+        time.sleep(45 if mode == "yahoo" else 8)
+
+
+def api(route, p):
+    mode = p.get("mode", "yahoo")
+    if mode not in MODES:
+        raise ValueError("Unknown data feed.")
+    demo = mode == "sample"
+    s = valid(p.get("symbol", "RELIANCE.NS"))
+    if route == "setup":
+        return dict(
+            broker=bool(feeds.TOKEN),
+            directory=len(feeds.directory),
+            boost=os.getenv("STOCKINTEL_BOOST") == "1",
+            llm=bool(os.getenv("OLLAMA_MODEL")),
+        )
+    if route == "search":
+        return feeds.search(p.get("q", ""), demo)
+    if route == "refresh":
+        return feeds.refresh_directory()
+    if route == "snapshot":
+        return snapshot(s, demo)
+    if route == "quote":
+        return feeds.quotes((s,), mode).get(s)
+    if route == "minute":
+        return candles(feeds.intraday(s, mode), True)
+    if route == "list":
+        syms = list(dict.fromkeys(valid(v) for v in p["symbols"][:30]))
+        return parallel(lambda x: summary(x, demo), syms)
+    if route == "forecast":
+        return predict(s, demo, int(p.get("h", 1)))
+    if route == "headlines":
+        return headlines(s, demo)
+    if route == "fundamentals":
+        return feeds.fundamentals(s, demo)
+    if route == "world":
+        return global_market(s, demo)
+    if route == "policy":
+        return policy(demo)
+    if route == "analyse":
+        return impact(p["title"][:4000])
+    if route in ["flows", "deals"]:
+        return reports(route, p.get("source"), demo)
+    if route == "options":
+        return chain(s, p.get("source"), demo, p.get("expiry"))
+    if route == "import":
+        if demo:
+            raise ValueError("Switch out of sample mode first.")
+        result = import_data(p["kind"], s, p["text"])
+        return result
+    if route == "risk":
+        holdings = {valid(k): float(v) for k, v in p["holdings"].items()}
+        if len(holdings) > 20 or not holdings:
+            raise ValueError("Enter 1 to 20 different Indian equities.")
+        if any(k.startswith("^") for k in holdings):
+            raise ValueError("Use equity tickers for your portfolio.")
+        data = parallel(lambda a: daily(a, demo)[0], list(holdings))
+        missing = [s for s, v in data.items() if v is None]
+        if missing:
+            raise ValueError(
+                "Missing prices for "
+                + ", ".join(missing)
+                + ". No holdings were silently dropped."
+            )
+        return portfolio(data, holdings)
+    if route == "alerts":
+        if p.get("action") == "add":
+            if mode == "broker" and not feeds.TOKEN:
+                raise ValueError("No Upstox token.")
+            new_alert(mode, s, p["side"], float(p["level"]))
+        if p.get("action") == "delete":
+            with db() as c:
+                c.execute(
+                    "DELETE FROM alerts WHERE mode=? AND id=?", (mode, int(p["id"]))
+                )
+        return alerts(mode)
+    if route == "ask":
+        q = p["question"].strip()[:1000]
+        if not q:
+            raise ValueError("Enter a research question.")
+        context = {}
+        for label, fn in [
+            ("stock", lambda: snapshot(s, demo)),
+            ("model", lambda: predict(s, demo, 1)),
+            ("news", lambda: headlines(s, demo)),
+            ("fundamentals", lambda: feeds.fundamentals(s, demo)),
+            ("policy", lambda: policy(demo)),
+            ("world", lambda: global_market(s, demo)),
+        ]:
+            if label == "fundamentals" and not re.search(
+                "valuation|fundament|roe|margin|debt|growth|earn|pe ratio|p/e|profit",
+                q,
+                re.I,
+            ):
+                continue
+            if label == "policy" and not re.search(
+                "policy|rbi|government|interest rate|budget", q, re.I
+            ):
+                continue
+            if label == "world" and not re.search(
+                "world|global|crude|nasdaq|dollar|foreign", q, re.I
+            ):
+                continue
+            try:
+                context[label] = fn()
+            except Exception:
+                continue
+        return answer(s, q, jsonsafe(context), demo, p.get("history", [])[-4:])
+    raise ValueError("Unknown action.")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def local(self):
+        hosts = {
+            "127.0.0.1:" + str(self.server.server_port),
+            "localhost:" + str(self.server.server_port),
+        }
+        return self.headers.get("Host") in hosts and self.headers.get(
+            "Origin", "http://" + self.headers.get("Host", "")
+        ) == "http://" + self.headers.get("Host", "")
+
+    def reply(self, status, body, kind="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", kind + "; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (ConnectionError, OSError):
+            pass
+
+    def do_GET(self):
+        if not self.local():
+            return self.reply(403, b"{}")
+        path = urlsplit(self.path).path
+        allowed = {
+            "/": ("web/index.html", "text/html"),
+            "/style.css": ("web/style.css", "text/css"),
+            "/app.js": ("web/app.js", "text/javascript"),
+            "/mark.svg": ("web/mark.svg", "image/svg+xml"),
+        }
+        for k in ("flows", "deals", "options", "news"):
+            allowed["/" + k + ".csv"] = ("templates/" + k + ".csv", "text/csv")
+        if path not in allowed:
+            return self.reply(404, b"{}")
+        file, mime = allowed[path]
+        self.reply(200, (ROOT / file).read_bytes(), mime)
+
+    def do_POST(self):
+        if (
+            not self.local()
+            or self.headers.get("X-StockIntel") != "2"
+            or not self.path.startswith("/api/")
+        ):
+            return self.reply(403, b"{}")
+        try:
+            size = int(self.headers.get("Content-length", 0))
+            if not 0 < size <= 8_000_000:
+                raise ValueError("File exceeds the 8 MB limit.")
+            result = api(self.path[5:], json.loads(self.rfile.read(size)))
+            body = json.dumps(jsonsafe(result), allow_nan=False).encode()
+        except ValueError as exc:
+            return self.reply(
+                400,
+                json.dumps(
+                    {"error": str(exc)[:320] or "Invalid request or missing data."}
+                ).encode(),
+            )
+        except Exception as exc:
+            print("Request failed:", type(exc).__name__, flush=True)
+            return self.reply(
+                500,
+                b'{"error":"Data unavailable or unsupported response. Check your input and retry."}',
+            )
+        self.reply(200, body)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8520)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--sample", action="store_true")
+    parser.add_argument("--upstox", action="store_true")
+    args = parser.parse_args()
+    if args.upstox:
+        from getpass import getpass
+
+        feeds.TOKEN = getpass("Upstox access token (hidden, session only): ").strip()
+        if not feeds.TOKEN:
+            parser.error("No token entered. Use Start_StockIntel.cmd for public feeds.")
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    url = (
+        "http://127.0.0.1:"
+        + str(server.server_port)
+        + "/"
+        + ("?sample=1" if args.sample else "?broker=1" if args.upstox else "")
+    )
+    print(
+        "StockIntel AI 2.0  "
+        + url
+        + "\nKeep this window open for alerts. Press Ctrl+C to stop.",
+        flush=True,
+    )
+    for mode in MODES:
+        threading.Thread(target=worker, args=(mode,), daemon=True).start()
+    if not args.no_browser:
+        threading.Timer(0.7, webbrowser.open, args=[url]).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

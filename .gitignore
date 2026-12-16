@@ -1,14 +1,14 @@
-# Python environments and caches
 .venv/
-venv/
 __pycache__/
 *.py[cod]
+.ruff_cache/
 .pytest_cache/
+.stockintel-v2/
+*.db*
+*.log
+.env*
+*.pem
+*.key
+*.csv
+!templates/*.csv
 
-# Local credentials and editor settings
-.env
-.env.*
-!.env.example
-.streamlit/secrets.toml
-.vscode/
-.idea/
